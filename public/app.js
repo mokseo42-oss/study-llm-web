@@ -828,6 +828,175 @@
   }
   $("#recReset").addEventListener("click", resetAllRecords);
 
+  // ------------------------------------------------------------------ PDF export (브라우저 인쇄 → PDF 로 저장)
+  // 별도 라이브러리 없이 동작하고, 한글이 깨지지 않으며, PDF 안의 글자를 선택·검색할 수 있어요.
+  (function setupPdfExport() {
+    const css = document.createElement("style");
+    css.textContent = `
+      #printReport { display: none; }
+      @media print {
+        @page { size: A4; margin: 14mm; }
+        html.printing-report, html.printing-report body { height: auto !important; overflow: visible !important; display: block !important; background: #fff !important; color: #111 !important; }
+        html.printing-report body > *:not(#printReport) { display: none !important; }
+        html.printing-report #printReport { display: block !important; font: 11px/1.65 "Noto Sans KR","Malgun Gothic","Apple SD Gothic Neo",sans-serif; color: #111; background: #fff; }
+        #printReport h1 { font-size: 20px; margin: 0 0 4px; }
+        #printReport h2 { font-size: 14px; margin: 20px 0 8px; padding-bottom: 3px; border-bottom: 1.5px solid #333; page-break-after: avoid; }
+        #printReport .sub { color: #555; margin-bottom: 4px; }
+        #printReport table { width: 100%; border-collapse: collapse; margin: 6px 0; font-size: 10px; }
+        #printReport th, #printReport td { border: 1px solid #aaa; padding: 3px 5px; text-align: left; vertical-align: top; word-break: break-word; }
+        #printReport th { background: #eee; }
+        #printReport tr { page-break-inside: avoid; }
+        #printReport .turn { margin: 8px 0; padding: 7px 10px; border: 1px solid #ccc; border-radius: 5px; page-break-inside: avoid; }
+        #printReport .turn.user { background: #eef3fb; border-color: #b7c7e6; }
+        #printReport .turn.bot { background: #f7f7f7; }
+        #printReport .turn.sys { background: #fff; border-style: dashed; color: #666; }
+        #printReport .who { font-weight: 700; margin-bottom: 3px; }
+        #printReport .who span { font-weight: 400; color: #666; margin-left: 6px; }
+        #printReport .body { word-break: break-word; }
+        #printReport .body p { margin: 0 0 5px; }
+        #printReport .body ul, #printReport .body ol { margin: 3px 0 5px 18px; padding: 0; }
+        #printReport .trace { margin-top: 6px; padding-top: 5px; border-top: 1px dashed #999; font-size: 10px; color: #333; }
+        #printReport .trace b { color: #000; }
+        #printReport .bad { color: #b00020; font-weight: 700; }
+        #printReport .muted { color: #666; }
+        #printReport .skill { margin: 3px 0; }
+      }`;
+    document.head.appendChild(css);
+
+    const dimTxt = (v, src) => `${DIM_KO[v || "unknown"] || v}${src && src !== "unknown" ? "(" + (SOURCE_KO[src] || src) + ")" : ""}`;
+    const crtTxt = (o, withSrc) => `C ${dimTxt(o.concept, withSrc && o.concept_source)} · R ${dimTxt(o.reasoning, withSrc && o.reasoning_source)} · T ${dimTxt(o.transfer, withSrc && o.transfer_source)}`;
+    const fmtTime = (ts) => { try { return new Date(ts).toLocaleString("ko-KR"); } catch (e) { return ""; } };
+
+    function traceText(entry) {
+      const log = entry.log, events = entry.events || [];
+      let h = "";
+      for (const ev of events) {
+        if (ev.type === "aux_rule_2") {
+          const items = (ev.prior_misconceptions || []).map((m) => `${esc(m.skill)} (${m.times}회, ${m.vulnerability === "high" ? "취약도 높음" : "보통"})`).join(", ");
+          h += `<div><b>보조 규칙 2 · 취약 개념 재확인</b> — 참고한 이전 오개념: ${items}</div>`;
+        }
+      }
+      if (!log) return h ? `<div class="trace">${h}</div>` : "";
+      const action = log.next_action;
+      let ruleTag = "핵심 규칙";
+      if (AUX1.has(action)) ruleTag = "보조 규칙 1 · 목적지 확인";
+      else if (log.missing_key_point && (action === "guided_question" || action === "hint")) ruleTag = "보조 규칙 3 · 빠진 요소 하나";
+      const rc = log.rule_check || {};
+      const flags = [];
+      if (rc.chars_ok === false) flags.push(`글자 수 초과(${rc.chars}/${rc.char_limit})`);
+      if (rc.questions_ok === false) flags.push(`질문 ${rc.questions}개`);
+      if (rc.state_step_ok === false) flags.push("State 2단계 이동");
+      if (rc.tone_ok === false) flags.push("말투(합니다체)");
+      h += `<div><b>${esc(ruleTag)}</b> · ${esc(ACTION_LABEL[action] || action)} · 규칙 ${esc((log.applied_rules || []).join("·") || "-")}</div>`;
+      h += `<div><b>State</b> ${esc(STATE_LABEL[log.previous_skill_state] || log.previous_skill_state)} → ${esc(STATE_LABEL[log.current_skill_state] || log.current_skill_state)} · ${esc(crtTxt(log, true))}</div>`;
+      h += `<div><b>판단 근거</b> ${esc(log.evidence_note || "-")}</div>`;
+      if (log.previous_skill_state !== log.current_skill_state || log.transition_reason) h += `<div><b>상태 변경 조건</b> ${esc(log.transition_reason || "-")}</div>`;
+      if (log.core_misconception) h += `<div><b>오개념</b> 핵심 오개념 감지</div>`;
+      if (log.missing_key_point) h += `<div><b>빠진 핵심 요소</b> ${esc(log.missing_key_point)}</div>`;
+      h += `<div><b>의도</b> ${esc(log.intent)} · <b>턴</b> ${esc(log.turn_id)} · ` + (flags.length ? `<span class="bad">규칙 검사: ${esc(flags.join(", "))}</span>` : "규칙 검사 통과") + `</div>`;
+      return `<div class="trace">${h}</div>`;
+    }
+
+    function buildReportHtml() {
+      const L = store.learn, st = L.state || {}, p = L.progress || {}, logs = st.logs || [];
+      const ctx = st.learning_context || {};
+      const topic = p.topic || ctx.topic || "(주제 미정)";
+      const goal = p.goal || ctx.goal || "";
+      let h = `<h1>STUDY — 학습 대화 기록</h1>`
+        + `<div class="sub">주제: <b>${esc(topic)}</b>${goal ? " · 목표: " + esc(goal) : ""}</div>`
+        + `<div class="sub">내보낸 시각: ${esc(new Date().toLocaleString("ko-KR"))} · 대화 ${L.chat.length}개 · 로그 ${logs.length}턴</div>`;
+
+      // 1. 학습 진행 상황
+      h += `<h2>1. 학습 진행 상황</h2>`;
+      if (p.skills && p.skills.length) {
+        const closedText = { confirmed: "개념 확인됨", revealed: "답 안내 후 마무리에서 재확인", skipped: "건너뜀 (마무리에서 확인)" };
+        h += `<table><thead><tr><th>하위 개념</th><th>State</th><th>C 개념</th><th>R 이유</th><th>T 적용</th><th>비고</th></tr></thead><tbody>`
+          + p.skills.map((s, i) => {
+            const d = s.dimensions || {};
+            let note = s.unvisited ? "아직 시작하지 않음" : (closedText[s.closed] || "");
+            if (s.closed === "confirmed" && s.needs_recheck && !s.rechecked) note = "도움을 받고 통과 · 마무리에서 재확인";
+            if (s.deepen_incomplete) note = "이유·적용은 다 확인하지 못하고 넘어감";
+            return `<tr><td>${i + 1}. ${esc(s.label)}</td><td>${esc(STATE_LABEL[s.state || "Unconfirmed"] || s.state)}</td>`
+              + `<td>${esc(dimTxt(d.concept))}</td><td>${esc(dimTxt(d.reasoning))}</td><td>${esc(dimTxt(d.transfer))}</td><td>${esc(note)}</td></tr>`;
+          }).join("") + `</tbody></table>`
+          + `<div class="muted">진행 ${esc(p.done)}/${esc(p.total)} · 현재 단위 취약도: ${esc({ unknown: "아직 평가되지 않음", low: "낮음", moderate: "보통", high: "높음" }[p.vulnerability] || p.vulnerability || "-")}</div>`;
+      } else h += `<div class="muted">아직 진행 상황이 없어요.</div>`;
+
+      // 2. 대화 + 판정 로그
+      h += `<h2>2. 대화 · State 판정 · 규칙 검사</h2>`;
+      if (!L.chat.length) h += `<div class="muted">대화가 없어요.</div>`;
+      L.chat.forEach((e) => {
+        const time = e.ts ? `<span>${esc(fmtTime(e.ts))}</span>` : "";
+        if (e.role === "user") { h += `<div class="turn user"><div class="who">학습자${time}</div><div class="body">${esc(e.content).replace(/\n/g, "<br>")}</div></div>`; return; }
+        if (e.role === "system") { h += `<div class="turn sys"><div class="body">${esc(e.content)}</div></div>`; return; }
+        const body = e.kind === "markdown" ? md(e.content) : esc(e.content).replace(/\n/g, "<br>");
+        let extra = "";
+        if (e.rating === 1 || e.rating === -1 || e.note) extra = `<div class="trace"><b>응답 평가</b> ${e.rating === 1 ? "도움이 됐어요" : e.rating === -1 ? "아쉬워요" : ""}${e.note ? " · 메모: " + esc(e.note) : ""}</div>`;
+        const where = e.status && e.status.total ? `<span>${esc(e.status.where || "")} · 진행 ${esc(e.status.done)}/${esc(e.status.total)}</span>` : "";
+        h += `<div class="turn bot"><div class="who">STUDY${time}${where}</div><div class="body">${body}</div>${traceText(e)}${extra}</div>`;
+      });
+
+      // 3. 취약 개념 노트
+      h += `<h2>3. 취약 개념 노트</h2>`;
+      const weak = [];
+      for (const u of L.units || []) for (const s of u.skills || []) {
+        if ((s.misconceptions || []).length) weak.push({ unit: u.concept_id, label: s.label, n: s.misconceptions.length, list: s.misconceptions, state: s.state });
+      }
+      h += weak.length
+        ? weak.map((w) => `<div class="skill"><b>${esc(w.label)}</b> <span class="muted">(${esc(w.unit)})</span> · ${w.n >= 2 ? "취약도 높음" : "보통"} · ${esc(STATE_LABEL[w.state] || w.state || "")}<br>`
+          + w.list.map((m) => `· ${esc(m)}`).join("<br>") + `</div>`).join("")
+        : `<div class="muted">기록된 오개념이 없어요.</div>`;
+
+      // 4. 세션 규칙 검사
+      h += `<h2>4. 세션 규칙 검사</h2>`;
+      if (logs.length) {
+        const f = (k) => logs.filter((l) => (l.rule_check || {})[k] === false).length;
+        const changes = logs.filter((l) => l.previous_skill_state !== l.current_skill_state).length;
+        h += `<div>검사한 턴 ${logs.length} · 글자 수 초과 ${f("chars_ok")} · 질문 2개 이상 ${f("questions_ok")} · State 2단계 이동 ${f("state_step_ok")} · 합니다체 ${f("tone_ok")} · State 변경 ${changes}</div>`;
+        h += `<table><thead><tr><th>턴</th><th>학습자 입력</th><th>의도</th><th>행동 / 규칙</th><th>State</th><th>C·R·T</th><th>판단 근거</th><th>검사</th></tr></thead><tbody>`
+          + logs.map((l) => {
+            const c = l.rule_check || {};
+            const bad = [c.chars_ok === false && "글자", c.questions_ok === false && "질문", c.state_step_ok === false && "State", c.tone_ok === false && "말투"].filter(Boolean);
+            return `<tr><td>${esc(l.turn_id)}</td><td>${esc(l.user_input)}</td><td>${esc(l.intent)}</td>`
+              + `<td>${esc(ACTION_LABEL[l.next_action] || l.next_action)}<br><span class="muted">규칙 ${esc((l.applied_rules || []).join("·"))}</span></td>`
+              + `<td>${esc(STATE_SHORT[l.previous_skill_state])} → ${esc(STATE_SHORT[l.current_skill_state])}</td><td>${esc(crtTxt(l, false))}</td>`
+              + `<td>${esc(l.evidence_note)}</td><td>${bad.length ? `<span class="bad">${esc(bad.join(", "))}</span>` : "통과"}</td></tr>`;
+          }).join("") + `</tbody></table>`;
+      } else h += `<div class="muted">아직 기록된 턴이 없어요.</div>`;
+      return h;
+    }
+
+    function exportPdf() {
+      const L = store.learn;
+      if (!L.chat.length && !((L.state || {}).logs || []).length) return toast("내보낼 대화가 아직 없어요.");
+      let host = document.getElementById("printReport");
+      if (!host) { host = document.createElement("div"); host.id = "printReport"; document.body.appendChild(host); }
+      host.innerHTML = buildReportHtml();
+      const oldTitle = document.title;
+      document.title = `STUDY_학습기록_${stamp()}`;           // 저장 파일명 기본값
+      document.documentElement.classList.add("printing-report");
+      const done = () => {
+        document.documentElement.classList.remove("printing-report");
+        document.title = oldTitle; host.innerHTML = "";
+        window.removeEventListener("afterprint", done);
+      };
+      window.addEventListener("afterprint", done);
+      toast("인쇄 창에서 대상을 'PDF로 저장'으로 선택해 주세요.", 3500);
+      setTimeout(() => window.print(), 80);
+    }
+
+    // index.html 을 고치지 않아도 되도록, 기존 '기록 내보내기' 버튼 옆에 버튼을 자동으로 추가해요.
+    const addBtn = (anchor) => {
+      if (!anchor) return;
+      const b = document.createElement("button");
+      b.type = "button"; b.className = anchor.className; b.textContent = "대화 PDF 내보내기";
+      b.addEventListener("click", exportPdf);
+      anchor.after(b);
+    };
+    addBtn($("#recExport"));
+    addBtn($('[data-manage="export"]'));
+  })();
+
   // ------------------------------------------------------------------ boot
   applyResearch(); renderChat(); renderSide(); renderCompare(); renderSurvey(); renderLab(); checkHealth();
 })();
