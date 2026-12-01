@@ -627,15 +627,12 @@ def v313_chromatography_dialogue_test():
         _quiet(study_turn, "고정상은 잡아두고 이동상이 실어 나름")
         assert logs[-1]["next_action"] == "advance_next" and rec["skill_records"]["phases"]["state"] == "State2"
         assert rec["active_skill_id"] == "separation"
-        # 7) 개념 3: 같은 개념에서 두 번 물어도 모르면 답을 알려주고 넘어간다.
+        # 7) 개념 3: '모르겠어'가 두 번 이어지면 더 묻지 않고 답을 알려주고 넘어간다 (v3.15).
         fake.queue(**_ev("separation", **_NO, learner_stuck=True))
         _quiet(study_turn, "몰라 ㅋㅋ")
         assert logs[-1]["next_action"] == "hint"
         fake.queue(**_ev("separation", **_NO, learner_stuck=True))
         _quiet(study_turn, "그래도 모르겠어")
-        assert logs[-1]["next_action"] == "hint" and rec["skill_records"]["separation"]["help_level"] == 2   # 두 번째 힌트(한 단계 더 구체적)
-        fake.queue(**_ev("separation", **_NO, learner_stuck=True))
-        _quiet(study_turn, "진짜 모르겠어")
         assert logs[-1]["next_action"] == "reveal_and_next"
         s3 = rec["skill_records"]["separation"]
         assert s3["revealed"] and s3["closed"] == "revealed" and rec["active_skill_id"] == "rf_values"
@@ -669,7 +666,7 @@ def v313_chromatography_dialogue_test():
         # 11) 규칙 검사: 글자 수·질문 수·State 이동
         assert all(l["rule_check"]["questions_ok"] and l["rule_check"]["state_step_ok"] for l in logs)
         assert audit_logs.__name__ if "audit_logs" in globals() else True
-    print("v3.13 chromatography dialogue scenario: 36/36 passed")
+    print("v3.13 chromatography dialogue scenario: 35/35 passed")
 
 
 def v313_first_request_and_direction_tests():
@@ -813,10 +810,7 @@ def v313_stuck_is_not_explain_request_test():
         assert rec["skill_records"]["chroma_def"]["ask_count"] == 2
         fake.queue(**_ev("chroma_def", **_NO, intent="explain", explicit_explain_request=False))
         _quiet(study_turn, "모르겠어")
-        assert logs[-1]["next_action"] == "hint"                      # 진단 질문은 세지 않으므로 힌트를 한 번 더 준다
-        fake.queue(**_ev("chroma_def", **_NO, intent="explain", explicit_explain_request=False))
-        _quiet(study_turn, "그래도 모르겠어")
-        assert logs[-1]["next_action"] == "reveal_and_next"          # 도움 질문 두 번 뒤에도 모르면 답을 알려주고 이동
+        assert logs[-1]["next_action"] == "reveal_and_next"          # v3.15: '모르겠어'가 두 번이면 답을 알려주고 이동
         assert rec["skill_records"]["chroma_def"]["closed"] == "revealed"
     with _scenario_sandbox() as fake:
         rec = _start_unit(fake)
@@ -824,7 +818,7 @@ def v313_stuck_is_not_explain_request_test():
         _quiet(study_turn, "그냥 설명해줘")                           # 진짜 설명 요청은 그대로 따른다 (규칙 1)
         assert logs[-1]["next_action"] == "full_explanation"
         assert rec["skill_records"]["chroma_def"]["ask_count"] == 1
-    print("v3.13 stuck-vs-explain intent guard: 7/7 passed")
+    print("v3.13 stuck-vs-explain intent guard: 6/6 passed")
 
 
 v313_stuck_is_not_explain_request_test()
@@ -849,14 +843,11 @@ def v313_autosave_resume_test():
         rec = _record()
         assert learning_phase == "learning" or learning_phase == "diagnosing"
         assert rec["skill_records"]["chroma_def"]["ask_count"] == 2 and rec["active_task"]["kind"] == "hint"
-        # 이어서 같은 단계로 진행: 두 번째 힌트(한 단계 더 구체적) 뒤에도 모르면 답을 알려주고 이동
+        # 이어서 같은 단계로 진행: 불러온 뒤에도 '모르겠어' 횟수가 이어져 두 번째에 답을 알려주고 이동 (v3.15)
         fake.queue(**_ev("chroma_def", **_NO, learner_stuck=True))
         _quiet(study_turn, "그래도 모르겠어")
-        assert logs[-1]["next_action"] == "hint"
-        fake.queue(**_ev("chroma_def", **_NO, learner_stuck=True))
-        _quiet(study_turn, "진짜 모르겠어")
         assert logs[-1]["next_action"] == "reveal_and_next"
-    print("v3.13 autosave / resume: 6/6 passed")
+    print("v3.13 autosave / resume: 5/5 passed")
 
 
 v313_autosave_resume_test()
@@ -1720,3 +1711,170 @@ def v3141_final_fixes_test():
 v3141_final_fixes_test()
 
 PROGRESSION_MODE = _SAVED_PROGRESSION_MODE      # 테스트가 끝나면 설정한 진행 방식으로 되돌린다
+
+
+# v3.15 tests (API 없이): 1 주제 이탈 · 2 학습자 질문 · 3 반복 질문 · 4 '모르겠어' 처리
+# 점검 문서(대화 사례 1~6)에서 나온 문제를 재현해 고쳐졌는지 확인한다.
+
+
+def v315_helper_test():
+    assert _is_short_yes("응") and _is_short_yes("ㅇㅇ 이어서 하자") and _is_short_yes("좋아 계속!")
+    assert not _is_short_yes("응 근데 왜 그래?") and not _is_short_yes("응 고정상이 붙잡아요") and not _is_short_yes("")
+    assert _sounds_like_study_request("활성화에너지에 대해 알고 싶어") and _sounds_like_study_request("다른 주제로 넘어가자")
+    assert not _sounds_like_study_request("근데 오늘 점심 뭐 먹지") and not _sounds_like_study_request("배고프다")
+    assert _last_task_question("좋아요. 고정상은 붙잡아요.\n\n그럼 이동상은 무슨 일을 할까요?") == "그럼 이동상은 무슨 일을 할까요?"
+    assert _last_task_question("좋아요. 고정상은 붙잡아요. 이동상은 무슨 일을 할까요?") == "고정상은 붙잡아요. 이동상은 무슨 일을 할까요?"
+    print("v3.15 helper checks: 6/6 passed")
+
+
+v315_helper_test()
+
+
+def v315_off_topic_test():
+    """사례 4: '점심 뭐 먹지'가 새 학습 주제가 되던 문제 → 짧게 받고 하던 질문으로 돌아간다."""
+    global PROGRESSION_MODE
+    old_mode = PROGRESSION_MODE
+    try:
+        with _scenario_sandbox() as fake:
+            PROGRESSION_MODE = "per_skill"
+            rec = _start_unit(fake)
+            task_before = dict(rec["active_task"] or {})
+            q = _last_task_question(task_before.get("prompt", ""))
+            turns = rec["skill_records"]["chroma_def"]["turns_spent"]
+            # 1) 평가기가 잡담을 주제 변경(change_goal)으로 잘못 봐도 새 단원을 만들지 않는다
+            fake.queue(**_ev("__UNMAPPED__", **_NO, intent="change_goal", topic_detected="점심 메뉴"))
+            _quiet(study_turn, "근데 오늘 점심 뭐 먹지")
+            assert logs[-1]["next_action"] == "off_topic_redirect" and learning_context["topic"] == "크로마토그래피"
+            assert q and logs[-1]["response"].endswith(q) and "하던 질문으로 돌아갈게요" in logs[-1]["response"]
+            assert rec["active_task"]["prompt"] == task_before["prompt"]           # 하던 과제는 그대로
+            assert rec["skill_records"]["chroma_def"]["turns_spent"] == turns       # 잡담은 질문 횟수에 넣지 않는다
+            assert "수업 자료" in fake.response_inputs[-1]["action_instruction"]      # '수업 자료'라고 말하지 말라는 지시
+            assert "out_of_scope_error" not in fake.response_inputs[-1]
+            # 2) 평가기가 continue로 봐도, 어느 개념과도 이어지지 않는 내용 없는 말이면 잡담으로 처리
+            fake.queue(**_ev("__UNMAPPED__", **_NO))
+            _quiet(study_turn, "배고프다 ㅠ")
+            assert logs[-1]["next_action"] == "off_topic_redirect" and logs[-1]["response"].endswith(q)
+            # 3) 같은 주제 안에서 목표를 바꾸는 말은 그대로 목표 변경으로 둔다
+            fake.queue(**_ev("chroma_def", **_NO, intent="change_goal", topic_detected="크로마토그래피",
+                             goal_detected="Rf값 위주로 이해"))
+            _quiet(study_turn, "크로마토그래피 Rf값 위주로 해줘")
+            assert logs[-1]["intent"] == "change_goal" and logs[-1]["next_action"] != "off_topic_redirect"
+        with _scenario_sandbox() as fake:
+            PROGRESSION_MODE = "per_skill"
+            _start_unit(fake)
+            # 4) 진짜 다른 주제 공부 요청은 예전처럼 새 단원으로 시작한다
+            fake.queue(**_ev("__UNMAPPED__", **_NO, intent="change_goal", topic_detected="활성화에너지"))
+            fake.router_script = lambda t: {"topic": "활성화에너지", "goal": "활성화에너지 이해", "needs_clarification": False,
+                                            "clarification_question": "", "intent": "structured_learning", "direct_request": ""}
+            _quiet(study_turn, "활성화에너지에 대해 알고 싶어")
+            assert learning_context["topic"] == "활성화에너지" and learning_phase == "awaiting_registry_confirmation"
+    finally:
+        PROGRESSION_MODE = old_mode
+    print("v3.15 off-topic checks: 13/13 passed")
+
+
+v315_off_topic_test()
+
+
+def v315_side_question_test():
+    """사례 6: 학습자가 질문하면 먼저 답하고 '이어서 할까요?' → '응'이면 하던 질문으로 돌아간다."""
+    global PROGRESSION_MODE
+    old_mode = PROGRESSION_MODE
+    try:
+        with _scenario_sandbox() as fake:
+            PROGRESSION_MODE = "per_skill"
+            rec = _start_unit(fake)
+            task_before = dict(rec["active_task"] or {})
+            q = _last_task_question(task_before.get("prompt", ""))
+            state_before = rec["skill_records"]["chroma_def"]["state"]
+            # 1) 질문 속에 틀린 생각이 있어도 오개념 판정이 아니라 답해 줄 질문으로 처리한다
+            fake.queue(**_ev("chroma_def", **_NO, intent="side_question", misconception_note="모든 성분이 같은 속도로 움직인다고 생각함"))
+            _quiet(study_turn, "근데 결국 다 같은 속도로 움직이는 거 아냐?")
+            assert logs[-1]["next_action"] == "answer_side_question" and rec.get("pending_resume")
+            ctx = fake.response_inputs[-1]
+            assert "이어서 해 볼까요" in ctx["action_instruction"] and "그 이유" in ctx["action_instruction"]
+            assert ctx["misconception_note"].startswith("모든 성분이")
+            assert rec["skill_records"]["chroma_def"]["state"] == state_before            # 질문은 이해 증거가 아니다
+            assert rec["active_task"]["prompt"] == task_before["prompt"]
+            assert _limit_for("answer_side_question", rec) == MAX_EXPLAIN_CHARS           # 답이 잘리지 않게
+            # 2) '응 이어서 하자' → LLM을 부르지 않고 하던 질문을 그대로 다시 보여 준다
+            n_resp = len(fake.response_inputs)
+            fake.queue(**_ev("chroma_def", **_NO))
+            _quiet(study_turn, "응 이어서 하자")
+            assert logs[-1]["next_action"] == "resume_task" and len(fake.response_inputs) == n_resp
+            assert logs[-1]["response"] == "좋아요, 이어서 볼게요.\n\n" + q
+            assert not rec.get("pending_resume")
+            # 3) 이어서 하자는 답이 없었던 평소의 '응'은 이어서 하기로 보지 않는다 (막힘 처리 그대로)
+            fake.queue(**_ev("chroma_def", **_NO))
+            _quiet(study_turn, "응")
+            assert logs[-1]["next_action"] != "resume_task"
+    finally:
+        PROGRESSION_MODE = old_mode
+    print("v3.15 side-question / resume checks: 11/11 passed")
+
+
+v315_side_question_test()
+
+
+def v315_stuck_twice_explains_test():
+    """사례 2·5: '모르겠어'에 같은 질문을 말만 바꿔 계속 묻던 문제 → 두 번째에 설명해 주고 넘어간다."""
+    global PROGRESSION_MODE
+    old_mode = PROGRESSION_MODE
+    try:
+        with _scenario_sandbox() as fake:
+            PROGRESSION_MODE = "per_skill"
+            rec = _start_unit(fake)
+            s1 = rec["skill_records"]["chroma_def"]
+            fake.queue(**_ev("chroma_def", **_NO, learner_stuck=True))
+            _quiet(study_turn, "몰라")
+            assert logs[-1]["next_action"] == "hint" and s1["stuck_count"] == 1
+            fake.queue(**_ev("chroma_def", **_NO, learner_stuck=True))
+            _quiet(study_turn, "몰라 그냥")
+            assert logs[-1]["next_action"] == "reveal_and_next" and s1["closed"] == "revealed"
+            assert fake.response_inputs[-1]["reveal_key_points"] == ["혼합물 분리 방법", "성분 특성 차이 이용"]
+            assert rec["active_skill_id"] == "phases" and rec["skill_records"]["phases"]["stuck_count"] == 0   # 개념마다 새로 센다
+            # 내용 있는 답을 하면 횟수가 0으로 돌아간다
+            fake.queue(**_ev("phases", **_NO, learner_stuck=True))
+            _quiet(study_turn, "모르겠어")
+            fake.queue(**_ev("phases", c="partial", cs="hint_assisted", key_points_covered=1))
+            _quiet(study_turn, "고정상은 붙잡는 거?")
+            assert rec["skill_records"]["phases"]["stuck_count"] == 0
+        with _scenario_sandbox() as fake:
+            PROGRESSION_MODE = "per_skill"
+            rec = _start_unit(fake)
+            # 이유(R) 단계: 힌트 1번 뒤에도 모르면 빠진 연결을 설명해 주고 넘어간다 (예전: 설명 없이 넘어감)
+            fake.queue(**_ev("chroma_def", **_IND, key_points_covered=2))
+            _quiet(study_turn, "혼합물을 성분 특성 차이로 분리하는 방법")
+            assert logs[-1]["next_action"] == "reasoning_question"
+            fake.queue(**_ev("chroma_def", **_NO, learner_stuck=True))
+            _quiet(study_turn, "모르겠어")
+            assert logs[-1]["next_action"] == "hint"
+            fake.queue(**_ev("chroma_def", **_NO, learner_stuck=True, missing_key_point="성분마다 상과의 친화력이 달라 이동 속도가 달라진다"))
+            _quiet(study_turn, "그래도 모르겠어")
+            assert logs[-1]["next_action"] == "advance_next" and logs[-1]["closed_how"] == "moved_on"
+            ctx = fake.response_inputs[-1]
+            assert ctx["missing_link"].startswith("성분마다") and ctx["explain_key_points"] == ["혼합물 분리 방법", "성분 특성 차이 이용"]
+            ins = ctx["action_instruction"]
+            assert "이유의 답" in ins and "이유와 적용은 여기까지" in ins and "새로운 설명은 덧붙이지" not in ins
+            assert _limit_for("advance_next", rec) == MAX_EXPLAIN_CHARS
+    finally:
+        PROGRESSION_MODE = old_mode
+    print("v3.15 stuck → explain checks: 13/13 passed")
+
+
+v315_stuck_twice_explains_test()
+
+
+def v315_no_repeat_question_prompt_test():
+    """사례 1·3: 학습자가 이미 말한 것(예: '물')을 말만 바꿔 다시 묻던 문제 → 프롬프트 규칙 확인."""
+    assert "off_topic" in EVALUATOR_PROMPT and "side_question" in EVALUATOR_PROMPT
+    assert "off_topic" in VALID_INTENTS and "side_question" in VALID_INTENTS
+    assert len(EVALUATOR_PROMPT) < 9500                       # 프롬프트가 다시 길어지지 않게
+    assert "Never ask for something the learner already said correctly" in RESPONSE_PROMPT
+    src = inspect.getsource(_build_action_instruction)
+    assert "새 사례(다른 물질·숫자·상황)" in src and "방금 설명한 문장을 그대로 말하면 답이 되는 질문" in src
+    assert "이미 맞게 말한 내용은 다시 묻지" in src and "여러 문제를 냈을 때만" in src
+    print("v3.15 no-repeat prompt checks: 8/8 passed")
+
+
+v315_no_repeat_question_prompt_test()
