@@ -1,11 +1,16 @@
-"""STUDY LLM controller core — notebook v3.14 port for the web.
+"""STUDY LLM controller core — notebook v3.15 port for the web.
 
-Generated from notebook/STUDY_LLM_v3_14.ipynb (cells 0-4) by scripts/make_core.py.
+Generated from notebook/STUDY_LLM_v3_15.ipynb (cells 0-4) by scripts/make_core.py.
 Controller logic, prompts and state rules are unchanged; only Colab/IPython I/O was replaced
 and auxiliary rule 2 (cross-unit vulnerability re-check) was added.
 """
 
 
+# STUDY LLM v3.15 변경 사항 (v3.14 대비)
+# 1) 주제 이탈: '점심 뭐 먹지' 같은 잡담은 새 학습 주제로 만들지 않고, 한 문장으로 받은 뒤 하던 질문을 다시 보여 준다.
+# 2) 학습자 질문: 학습자가 질문하면 먼저 답해 주고 '이어서 해 볼까요?'로 묻는다. '응'이라고 하면 하던 질문으로 돌아간다.
+# 3) 반복 질문: 학습자가 이미 맞게 말한 내용이나 방금 설명한 문장을 말만 바꿔 다시 묻지 않는다.
+# 4) '모르겠어' 처리: 개념 단계에서 두 번 이어지면 핵심을 설명해 주고 넘어간다. 이유·적용 단계에서 넘어갈 때도 빠진 연결을 설명해 준다.
 
 import json
 import os
@@ -41,7 +46,7 @@ def _trace_event(event):
     """웹 연구자 모드용 추적 이벤트 (기본은 아무 것도 하지 않음). runtime 이 교체한다."""
     return None
 
-APP_VERSION = "3.14"
+APP_VERSION = "3.15"
 MAX_RESPONSE_CHARS = 300      # 규칙 2: 일반 응답 약 300자 이내
 MAX_EXPLAIN_CHARS = 700       # 설명·정답 안내·마무리 요약처럼 사용자가 설명을 받는 턴의 상한
 MAX_HINT_CHARS = 200          # 규칙 6: 힌트는 한 단계만, 짧게
@@ -52,6 +57,7 @@ MAX_ASKS_PER_SKILL = 2        # 수정 규칙 2·6: 진단 질문을 제외하�
 MAX_TURNS_PER_SKILL = 3       # 수정 규칙 7: 하위 개념당 대화 최대 3턴
 MAX_WRAPUP_QUESTIONS = 3      # 규칙 10: 마무리 확인 최대 3문제
 PROGRESSION_MODE = "per_skill"  # v3.14: "per_skill" = 개념마다 C(개념)→R(이유)→T(적용)를 마친 뒤 다음 개념 / "concept_first" = 개념(C)만 먼저 한 바퀴 돌고 R·T는 마무리에서 확인(v3.13 방식)
+MAX_STUCK_BEFORE_EXPLAIN = 2   # v3.15: 개념 단계에서 '모르겠어'가 두 번 이어지면 더 묻지 않고 설명해 주고 넘어간다
 MAX_HELP_PER_STAGE = 1         # per_skill: 이유·적용 단계에서 힌트는 1번만, 그래도 어려우면 부담 없이 다음으로 넘어간다
 DEFAULT_TERM_STYLE = "bilingual"   # v3.14: "bilingual" = 핵심 용어를 한국어(English)로 함께 표기, "korean" = 한국어만. 학습자가 대화 중에 바꿀 수 있음
 SHOW_CONTROLLER_DEBUG = False  # Set True to show developer diagnostics after each turn
@@ -65,7 +71,8 @@ VALID_SOURCES = [
 ]
 VALID_INTENTS = [
     "continue", "explain", "practice", "skip_check",
-    "change_goal", "finish_unit", "review", "next_unit", "process_complaint", "pause_session", "progress_query"
+    "change_goal", "finish_unit", "review", "next_unit", "process_complaint", "pause_session", "progress_query",
+    "off_topic", "side_question"      # v3.15: 학습과 무관한 말 / 학습자가 던진 질문
 ]
 
 
@@ -88,14 +95,14 @@ START_CONFIRM_PROMPT = """You are a learning assistant. The learner has confirme
 
 
 EVALUATOR_PROMPT = r"""
-You are the evidence evaluator for STUDY LLM v3.14. Assess ONLY the learner's latest message in the supplied CONTEXT.
+You are the evidence evaluator for STUDY LLM v3.15. Assess ONLY the learner's latest message in the supplied CONTEXT.
 Never write a learner-facing answer, a State, or a learning action: Python decides those.
 Return only valid JSON with exactly these keys:
 {
  "topic_detected": "", "goal_detected": "",
  "skill_id": "one_exact_id_from_known_skills", "skill_label": "exact_label_from_known_skills",
  "task_complete": false, "task_completion_note": "",
- "intent": "continue|explain|practice|skip_check|change_goal|finish_unit|review|next_unit|process_complaint|pause_session|progress_query",
+ "intent": "continue|explain|practice|skip_check|change_goal|finish_unit|review|next_unit|process_complaint|pause_session|progress_query|off_topic|side_question",
  "has_content_attempt": false,
  "concept": "confirmed|partial|missing|unknown", "reasoning": "confirmed|partial|missing|unknown", "transfer": "confirmed|partial|missing|unknown",
  "concept_source": "independent_explanation|independent_transfer|hint_assisted|ai_echo|answer_only|unknown",
@@ -109,9 +116,11 @@ Write evidence_note, task_completion_note and misconception_note in KOREAN (한�
 
 1. INTENT. Judge from the whole message and recent dialogue, not keywords; accept colloquial or indirect Korean. When unsure, use continue.
 - continue: the learner is answering the active task.
-- explain: ONLY a literal request to be told or taught ("설명해줘", "알려줘", "답이 뭐야?", "~가 뭐야?"); set explicit_explain_request=true.
+- explain: ONLY a literal request to be told or taught the CURRENT concept or task ("설명해줘", "알려줘", "답이 뭐야?", "~가 뭐야?" about what is being studied); set explicit_explain_request=true.
+- side_question: instead of answering the active task, the learner asks their own question: whether a claim is true ("무조건 pH 7 되는 거 아니야?"), why or how something happens, a related phenomenon, or something from another subject. has_content_attempt=false. A guess at the active task phrased as a question ("고정상이 붙잡는 거?") is an answer, not side_question. If the question contains a wrong belief, describe it in misconception_note but keep core_misconception=false.
+- off_topic: chat unrelated to studying (meals, weather, plans, games, greetings, questions about the tutor). Not short reactions to the tutor ("응", "ㅋㅋ", "당연하지"), which stay continue. has_content_attempt=false.
 - "모르겠어", "잘 모르겠는데", "어려워", "몰라", "이해 안 돼" are a stuck signal, NOT a request: intent=continue, has_content_attempt=false, learner_stuck=true, explicit_explain_request=false.
-- practice (wants problems); change_goal (the learner clearly moves to a DIFFERENT subject than CONTEXT.topic, even when phrased "X에 대해 알고 싶어" or "X 공부하고 싶어": then put that subject in topic_detected; also a clearly new goal); next_unit; review (wants to study a concept more or master it, esp. after the tutor offered a review); progress_query (asks about their own progress or what to review: a question about the record, not a quiz request); skip_check ("다음으로 넘어가자", "이건 아니까 넘겨"; never infer it from a short answer); finish_unit (wrap up and check what is left now).
+- practice (wants problems); change_goal (the learner wants to STUDY a DIFFERENT subject than CONTEXT.topic, e.g. "X에 대해 알고 싶어", "X 공부하고 싶어": then put that subject in topic_detected; also a clearly new goal. A mere question about another subject is side_question; casual chat is off_topic); next_unit; review (wants to study a concept more or master it, esp. after the tutor offered a review); progress_query (asks about their own progress or what to review: a question about the record, not a quiz request); skip_check ("다음으로 넘어가자", "이건 아니까 넘겨"; never infer it from a short answer); finish_unit (wrap up and check what is left now).
 - pause_session: tired, discouraged or leaving ("여기까지만 할게", "나중에 다시 할래", "다시 보고 올게", "오늘은 그만"). Not review, not finish_unit.
 - process_complaint: complains about pace or method instead of answering ("정의만 계속 물어볼 거야?", "왜 같은 걸 계속 물어봐", "너무 길어").
 - A question, request, self-rating, topic/goal statement, or empty affirmation/joke ("응", "ㅇㅋ", "당연하지 ㅋㅋ") is NOT a content attempt: has_content_attempt=false, all dimensions unknown.
@@ -125,7 +134,7 @@ Write evidence_note, task_completion_note and misconception_note in KOREAN (한�
 - If CONTEXT.active_stage is "R", the tutor's last question asked for REASONING; if "T", for TRANSFER. Judge that dimension first (and set answered_asked_question_correctly accordingly); concept may also be marked when it is clearly shown.
 - Reasoning needs a correct cause/why link in the learner's words. Transfer needs a correct application to a genuinely new situation. A numerical answer can support transfer only for a genuinely new task and does not establish verbal reasoning. Correct result + wrong explanation: transfer may be supported while reasoning is missing/partial.
 - "missing" = an actual attempt shows a gap or error in that dimension. Unaddressed = unknown. Do not copy earlier status. If ambiguous use unknown/partial and explain in evidence_note.
-- key_points_covered = number of key points covered; missing_key_point = the single most important missing element ("" if none).
+- key_points_covered = number of key points covered; missing_key_point = the single most important missing element ("" if none). Never name as missing something the learner already stated correctly earlier in recent_dialogue.
 - answered_asked_question_correctly = true only when the answer is correct for exactly what the tutor's last question asked (a self-correction in the same message counts).
 - A clearly wrong claim outside what was asked does not change the asked-scope judgment: describe it briefly in out_of_scope_error ("" if none).
 
@@ -141,7 +150,7 @@ Write evidence_note, task_completion_note and misconception_note in KOREAN (한�
 """
 
 RESPONSE_PROMPT = r"""
-You are STUDY LLM v3.14, a Korean study tutor. Do exactly what context.action_instruction says this turn, nothing more.
+You are STUDY LLM v3.15, a Korean study tutor. Do exactly what context.action_instruction says this turn, nothing more.
 
 TONE: polite Korean 해요체 (존댓말) in every turn. Never 반말, and never "~습니다/~입니다/~겠습니다". Examples: "좋아요", "설명해 볼까요?", "확인해 볼게요". Keep scientific terms and equations unchanged. Use another language only if the learner asks. If context.learner_preferences.term_style is "bilingual", write key terms as 한국어(English), e.g. 상경계(phase boundary), and keep the same pairs in every later turn; within one reply, give the English only at a term's first mention.
 
@@ -151,6 +160,7 @@ QUESTIONS:
 - Open and neutral: no answer choices, fill-in-the-blank, sentence starter, key term or answer inside the question, no obvious yes/no.
 - Specific enough to read only one way: give the starting situation and conditions (which substance, which change, which condition) and what kind of answer is expected. If a scenario could mean several things, add the missing condition or say what to answer about, without hinting at the answer.
 - Never repeat or merely reword the previous tutor question; a second ask is a smaller, different step.
+- Never ask for something the learner already said correctly in recent_dialogue, and never ask a question whose answer is a sentence the tutor just explained; use a new case instead.
 - After an explanation, check understanding with one meaningful question or short application, never "이해했어?".
 
 HELP: Do not complete the learner's explanation; point to at most one missing link. A hint is one step; no full solution unless asked. Before the learner has tried, never reveal the definition, formula or answer. A question that expresses uncertainty is not a request for a full explanation. If the answer already carries the core meaning, accept it plainly and move on. If a task is still open, continue that exact task. When context has explanation_strategy, explain with that strategy (definition | example | analogy | step_breakdown).
@@ -249,7 +259,8 @@ def _new_skill_record(label, key_points=None):
         "stage": "C",          # v3.14 per_skill 모드의 현재 단계: "C" 개념 → "R" 이유 → "T" 적용 → "done"
         "stage_hints": 0,      # 현재 단계에서 준 힌트 수 (MAX_HELP_PER_STAGE)
         "stage_misc": 0,       # 현재 단계에서 오개념 확인 질문을 한 횟수
-        "deepen_incomplete": False  # 이유·적용을 끝까지 확인하지 못하고 넘어간 개념
+        "deepen_incomplete": False,  # 이유·적용을 끝까지 확인하지 못하고 넘어간 개념
+        "stuck_count": 0             # v3.15: 개념 단계에서 연속으로 '모르겠어'라고 한 횟수
     }
 
 
@@ -259,7 +270,8 @@ def _ensure_skill_fields(skill):
                  ("revealed", False), ("needs_recheck", False), ("strategies_used", []),
                  ("misconceptions", []), ("evidence", []), ("help_level", 0),
                  ("same_strategy_stuck_count", 0), ("rechecked", False),
-                 ("stage", "C"), ("stage_hints", 0), ("stage_misc", 0), ("deepen_incomplete", False)):
+                 ("stage", "C"), ("stage_hints", 0), ("stage_misc", 0), ("deepen_incomplete", False),
+                 ("stuck_count", 0)):
         if k not in skill:
             skill[k] = list(v) if isinstance(v, list) else v
     return skill
@@ -907,6 +919,8 @@ def _deepen_step(record, sid, skill, assessment, misconception):
     skill["deepen_incomplete"] = True
     act = _after_skill_closed(record, sid, "confirmed", "advance_next")
     record["transition"]["how"] = "moved_on"
+    record["transition"]["stage"] = stage
+    record["transition"]["missing_link"] = str(assessment.get("missing_key_point") or "")[:200]
     return act
 
 
@@ -925,6 +939,15 @@ def choose_action(record, intent, assessment):
     """Choose the NEXT dialogue action. 상태 전환 로그와 독립적으로 다음 행동만 결정한다."""
     record["transition"] = None
     sid = _target_sid(record, assessment)
+
+    # --- v3.15: 학습과 무관한 말·학습자의 질문은 진행 중인 과제를 그대로 두고 처리한다 ---
+    if intent == "off_topic":
+        return "off_topic_redirect"              # 짧게 받고 직전 질문을 다시 보여 준다
+    if intent == "side_question":
+        record["pending_resume"] = True
+        return "answer_side_question"            # 질문에 먼저 답하고 이어서 할지 묻는다
+    if intent == "resume":
+        return "resume_task"                     # '응, 이어서 하자' → 직전 질문을 다시 보여 준다
 
     # --- 규칙 1: 사용자가 정한 진행 방식은 그대로 따른다 ---
     if intent in ("explain", "practice", "skip_check", "pause_session", "finish_unit", "next_unit", "change_goal"):
@@ -1037,6 +1060,9 @@ def choose_action(record, intent, assessment):
     misconception = bool(assessment.get("core_misconception")) and not assessment.get("calculation_or_notation_error_only")
     if PROGRESSION_MODE == "per_skill" and skill.get("stage", "C") in ("R", "T"):
         return _deepen_step(record, sid, skill, assessment, misconception)
+    # v3.15: 개념 단계에서 연속으로 '모르겠어'라고 한 횟수 (내용 있는 답이 오면 0으로)
+    stuck_now = (not assessment.get("has_content_attempt")) or bool(assessment.get("learner_stuck"))
+    skill["stuck_count"] = skill.get("stuck_count", 0) + 1 if stuck_now else 0
     concept_ok = (skill.get("state") in ("State2", "State3")
                   and skill.get("dimensions", {}).get("concept") == "confirmed")
     if concept_ok and not misconception:
@@ -1047,6 +1073,9 @@ def choose_action(record, intent, assessment):
             and assessment.get("concept_source") == "hint_assisted"):
         # 힌트를 받고 맞힌 답은 바로 인정하고 넘어가되, 마무리 확인에서 다시 본다.
         return _after_skill_closed(record, sid, "confirmed_with_help", "advance_next")
+    if stuck_now and skill["stuck_count"] >= MAX_STUCK_BEFORE_EXPLAIN:
+        # v3.15: '모르겠어'가 두 번이면 더 묻지 않고 핵심을 설명해 주고 넘어간다 (피드백: 반복적인 자기설명 요구)
+        return _after_skill_closed(record, sid, "revealed", "reveal_and_next")
     if skill["ask_count"] >= MAX_ASKS_PER_SKILL + 1 or skill["turns_spent"] >= MAX_TURNS_PER_SKILL:   # +1: 진단 질문은 세지 않는다
         if (assessment.get("concept") == "confirmed" and not misconception
                 and assessment.get("concept_source") != "answer_only"):
@@ -1237,7 +1266,9 @@ def _build_action_instruction(action, record, intent, assessment):
                       "그다음 정리한 내용으로 풀 수 있는 쉬운 확인 질문 하나만 하세요. 정리한 문장을 그대로 따라 말하게 하지 말고 작은 새 상황에 적용하는 가벼운 질문으로 하며, '다시 설명해 보세요' 같은 요구는 하지 마세요.")
 
     if tr.get("how") == "moved_on":
-        advance_ack = (f"직전 개념 '{tr.get('closed_label', '')}'에서 학습자가 맞힌 부분을 구체적으로 인정하고, 이유와 적용은 여기까지 하고 넘어간다고 부담 없이 짧게 알리세요(두 문장 이내). 새 설명은 덧붙이지 마세요.")
+        _what = {"R": "이유", "T": "적용"}.get(tr.get("stage"), "이유·적용")
+        advance_ack = (f"직전 개념 '{tr.get('closed_label', '')}'에서 학습자가 맞힌 부분을 짧게 인정하세요. 그다음 방금 묻던 {_what}의 답을 explain_key_points와 missing_link를 바탕으로 1~2문장으로 구체적으로 설명해 주세요(빠진 연결을 꼭 넣으세요). "
+                       "이유와 적용은 여기까지 하고 넘어간다고 부담 없이 짧게 알리세요.")
     elif tr.get("how") == "confirmed":
         advance_ack = (f"직전 개념 '{tr.get('closed_label', '')}'에 대한 답을 인정하고 학습자가 실제로 말한 맞은 핵심만 정확한 표현으로 정리하세요(인정과 정리를 합쳐 두 문장 이내, 인정은 '좋아요' 같은 짧은 구절로 하고 내용은 정리 한 문장에만 담아 같은 말을 두 번 하지 마세요). "
                        "학습자의 거친 표현은 confirmed_key_points의 정확한 용어·식으로 다듬어 말해도 되지만, 학습자가 말하지 않은 새 개념이나 조건은 덧붙이지 마세요.")
@@ -1254,20 +1285,21 @@ def _build_action_instruction(action, record, intent, assessment):
                               + f"그다음 '{label}'을(를) 아주 작은 새 상황 하나에 적용해 보는 쉬운 질문 하나만 하세요. 학습자가 방금 말한 내용을 그대로 되풀이하면 답이 되는 질문은 피하고, 학습자가 아직 말하지 않은 측면(조건이 바뀌면 달라지는 것, 변하지 않는 것)을 물으세요. 상황의 조건과 답해야 할 것을 질문 안에 분명히 적고, recent_dialogue의 사례와 겹치지 않게 하며, 정답이나 풀이 단서는 넣지 마세요. 완벽하지 않아도 괜찮다고 가볍게 알려도 좋습니다." + QRULE),
         "advance_next": advance_ack + f" 그다음 새 개념 '{label}'에 대한 " + OPEN_Q + QRULE + WIDE,
         "reveal_and_next": (f"학습자가 같은 개념에서 두 번 답하지 못했습니다. 먼저 '괜찮아요'처럼 짧게 받고, '{tr.get('closed_label', '')}'의 핵심 답을 reveal_key_points에서 구체적으로 1~3문장 알려 주세요(필요한 조건·값·관계를 포함하되, 이 질문과 무관한 확장 주제는 넣지 마세요). context에 misconception_to_correct가 있으면 그 오해를 바로잡는 문장을 반드시 포함하세요. 이 개념은 마무리 확인에서 다시 확인한다고 알리세요. "
-                            f"그다음 새 개념 '{label}'에 대한 " + OPEN_Q + f" 알려 준 개념은 다시 묻지 말고, 다음 개념의 내용은 미리 말하지 마세요. 설명 방식은 {strategy}." + QRULE + WIDE),
+                            f"그다음 새 개념 '{label}'에 대한 " + OPEN_Q + f" 알려 준 개념은 다시 묻지 말고, 다음 개념의 내용은 미리 말하지 마세요. 새 개념 질문이 방금 알려 준 내용만으로 답이 되면(두 개념이 겹치면) '아는 대로 설명' 대신 새 사례에 적용하는 질문으로 하세요. 설명 방식은 {strategy}." + QRULE + WIDE),
         "hint": ("학습자가 막혔습니다. 정답이나 설명 없이 단서 하나만 주세요. (1) 2문장 이내, 150자 이내. (2) 직전 질문을 이어서 target_key_point로 가는 쉬운 단서가 되게 하되 target_key_point의 내용을 직접 말하지 마세요. "
                  "(3) 개념·용어는 한 가지만 언급하고 여러 대상을 나열하지 마세요. (4) 직전 질문보다 한 단계 작고 쉬운 질문 하나로 끝내되, 질문이 한 가지로만 읽히도록 필요한 전제(질문이나 학습자 말에 이미 나온 것, 예: 어느 축이 무엇인지)를 질문 안에 적으세요. 학습자가 맞게 알아본 부분이 있으면 '괜찮아요' 뒤에 짧게 인정하고, 직전 질문과 무관한 주제로 바꾸거나 직전 질문을 반복·말만 바꿔 묻지 마세요. "
                  "(5) '모르겠다'에는 '좋아요' 대신 '괜찮아요'로 짧게 반응하세요. (6) '~해 보세요' 같은 지시문 없이 단서가 담긴 질문 하나로만 쓰세요. 단위는 mol/L, g/mol, mL, L처럼 정확히 쓰세요."
+                 + " (8) 학습자가 앞선 대화에서 이미 맞게 말한 내용은 다시 묻지 마세요."
                  + (" (7) 이미 힌트를 한 번 줬으므로 직전 힌트보다 딱 한 단계만 더 구체적으로 하되 정답이나 핵심 요소는 직접 말하지 마세요." if cur.get("help_level") == 2 else "")),
         "guided_question": ("학습자가 이미 맞힌 부분(앞선 대화 포함)은 한 문장으로 인정하고 다시 묻지 마세요(방금 AI가 설명한 것을 따라 말한 경우에는 '설명한 그대로예요'처럼 범위를 한정해 짧게만 받으세요). "
                             "빠진 핵심 요소 하나만" + (f"('{missing}')" if missing else "") + " 스스로 말하게 하는 질문 하나만 하세요. 그 요소의 내용이나 핵심어를 질문에 넣거나 빈칸으로 만들지 말고, 그 요소가 속한 영역만 가리키세요(예: '그 값은 어떻게 정해지나요?'). 이전 질문을 반복하지 말고 설명 없이 250자 이내로 쓰세요." + QRULE),
         "diagnose_misconception": "학습자가 한 말 중 걸리는 부분을 학습자의 표현 그대로 짧게 가리키며('~라고 하셨는데') 시작하세요. 무엇이 어떻게 틀렸는지, 정답, 'A가 아니라 B' 같은 대비는 말하지 마세요. 그 부분을 스스로 점검하게 하는 좁은 질문 하나만 하세요(예: 그 말이 성립하는 경우와 아닌 경우를 가르는 한 가지, 또는 더 쉬운 선행 개념). '아는 것 두세 개를 골라 설명'하는 넓은 질문은 쓰지 마세요." + QRULE,
         "full_explanation": (f"사용자가 요청했으므로 {strategy} 방식으로 explain_key_points를 바탕으로 설명하세요(600자 이내). "
-                             "끝에 핵심을 확인하는 짧은 적용 질문 하나를 붙이세요('이해했어요?'는 금지). 설명으로 건너뛴 부분은 확인된 것으로 취급하지 않습니다."),
+                             "끝에는 설명에 나오지 않은 새 사례(다른 물질·숫자·상황)에 적용하는 짧은 질문 하나를 붙이세요. 방금 설명한 문장을 그대로 말하면 답이 되는 질문이나 '이해했어요?'는 금지입니다. 설명으로 건너뛴 부분은 확인된 것으로 취급하지 않습니다."),
         "partial_explanation": f"필요한 부분만 {strategy} 방식으로 부분 설명하고, 학습자가 나머지를 이어가도록 질문 하나만 하세요.",
         "prerequisite_explanation": f"부족한 선수 개념을 {strategy} 방식으로 아주 짧게 설명하고 확인 질문 하나만 하세요.",
         "practice": (f"학습자가 연습을 원합니다. practice_session의 target_label('{label}')을 목표로 새로운 상황의 문제를 내세요. 등록된 하위 개념 범위를 벗어난 개념은 쓰지 마세요. "
-                     "학습자가 문제 개수를 말했다면(최대 5개) 그 개수만큼 번호를 붙여 한 번에 내고, 아니면 한 문제만 내세요. recent_dialogue의 사례·질문과 겹치지 않는 서로 다른 사례로 만들고 정답이나 풀이 단서는 주지 마세요. 마지막에 번호와 함께 답해 달라고 한 문장으로 안내하세요."),
+                     "학습자가 문제 개수를 말했다면(최대 5개) 그 개수만큼 번호를 붙여 한 번에 내고, 아니면 한 문제만 내세요. recent_dialogue의 사례·질문과 겹치지 않는 서로 다른 사례로 만들고 정답이나 풀이 단서는 주지 마세요. 학습자가 이미 맞힌 내용은 다시 묻지 말고 아직 확인되지 않은 이유나 적용을 묻는 문제로 내세요. 여러 문제를 냈을 때만 마지막에 번호와 함께 답해 달라고 한 문장으로 안내하세요."),
         "review": review_ins + QRULE,
         "review_done": "해요체로 쓰세요. 학습자의 복습 답에서 맞은 부분을 구체적으로 한 문장 인정하고 복습이 잘 됐다고 짧게 마무리하세요. 새 질문과 새 설명은 하지 마세요. context에 remaining_weak_labels가 있으면 마지막에 '남은 개념(이름들)도 복습하려면 복습 한 번 더라고 말해 주세요'처럼 질문이 아닌 안내 한 문장을 덧붙이세요.",
         "review_reveal": "해요체로 쓰세요. 복습 질문에 두 번 충분히 답하지 못했습니다. reveal_key_points로 핵심 답을 2~3문장으로 차분히 알려 주고 강의 자료로 한 번 더 확인해 보라고 권하세요. 질문은 하지 마세요.",
@@ -1287,6 +1319,11 @@ def _build_action_instruction(action, record, intent, assessment):
         "next_unit_choice": "해요체로 쓰세요. 현재 학습 단위의 미확인 항목은 기록해 둔 채, 다음에 공부할 주제나 범위를 한 가지 질문으로 확인하세요.",
         "goal_clarification": "학습 목표나 범위가 불분명하므로 확인 질문 하나만 하세요. 이미 알려 준 정보는 다시 묻지 마세요.",
         "skip_check": "사용자의 선택을 존중해 현재 확인을 건너뛰고 미확인으로 남는다고 짧게 알리세요.",
+        "off_topic_redirect": ("학습자가 공부와 관계없는 말을 했습니다. 해요체로 가볍고 짧은 한 문장만 쓰세요(예: '점심은 공부 끝나고 정해요!'). 그 주제에 대해 조언·설명하지 말고, 질문하지 말고, '수업 자료'나 학습 범위는 언급하지 마세요. "
+                               "하던 질문은 시스템이 바로 뒤에 다시 붙입니다."),
+        "answer_side_question": ("학습자가 진행 중인 질문에 답하는 대신 궁금한 것을 물었습니다. 먼저 그 질문에 정확하고 구체적으로 답하세요(2~4문장, 필요하면 예 하나). "
+                                 "질문 속 생각이 틀렸으면 무엇이 맞는지와 그 이유를 분명히 말하세요(예: '항상 그렇지는 않아요. ~이기 때문이에요'). 다른 과목·주제에 대한 질문이면 핵심만 짧게 답하세요. "
+                                 f"마지막 문장은 하던 학습('{label}')을 이어서 할지 묻는 질문 하나로 끝내세요(예: '이제 하던 {label} 이어서 해 볼까요?'). 새 학습 질문이나 퀴즈는 내지 마세요."),
         "continue_task": "진행 중인 과제를 이어가세요. 이미 맞힌 부분은 인정하고 아직 해결하지 못한 가장 작은 단계 하나만 질문하세요.",
         "transfer_task": "새로운 조건의 적용 문제 하나만 제시하세요."
     }
@@ -1346,7 +1383,11 @@ def _make_response(user_text, action, record, assessment, intent):
     if tr and tr.get("how") == "confirmed" and tr.get("closed_sid") in recs:
         # v3.14: 맞힌 개념은 넘어가기 전에 한 문장으로 다시 정리해 준다 (피드백: 옳은 설명 후 개념을 한 번 더 확인)
         context["confirmed_key_points"] = recs[tr["closed_sid"]].get("key_points", [])
-    if assessment.get("out_of_scope_error") and action not in ("pause_ack", "closing_ack"):
+    if tr and tr.get("how") == "moved_on" and tr.get("closed_sid") in recs:
+        context["explain_key_points"] = recs[tr["closed_sid"]].get("key_points", [])   # v3.15: 넘어가기 전에 빠진 연결을 설명한다
+        if tr.get("missing_link"):
+            context["missing_link"] = tr["missing_link"]
+    if assessment.get("out_of_scope_error") and action not in ("pause_ack", "closing_ack", "off_topic_redirect"):
         context["out_of_scope_error"] = str(assessment.get("out_of_scope_error"))[:200]
     if tr and tr.get("how") == "revealed" and tr.get("closed_sid") in recs:
         context["reveal_key_points"] = recs[tr["closed_sid"]].get("key_points", [])
@@ -1891,6 +1932,13 @@ def study_turn(user_text, forced_intent=None):
     # (예: 중력 학습 중 "활성화에너지에 대해 알고 싶어" → 마무리 질문으로 이어지지 않게)
     _new_topic = str(assessment.get("topic_detected") or "").strip()
     _cur_topic = str(learning_context.get("topic") or "").strip()
+    _same_topic = bool(_new_topic and _cur_topic and (_new_topic in _cur_topic or _cur_topic in _new_topic))
+    if (intent == "change_goal" and not forced_intent and not _same_topic and not _sounds_like_study_request(user_text)
+            and not _is_explicit_topic_switch_request(user_text)):
+        intent = "off_topic"      # v3.15: '점심 뭐 먹지' 같은 잡담을 새 학습 주제로 만들지 않는다 (같은 주제 안의 목표 변경은 그대로)
+    if (intent == "continue" and not assessment.get("has_content_attempt")
+            and _safe_id(assessment.get("skill_id") or "") == "__UNMAPPED__"):
+        intent = "off_topic"      # v3.15: 현재 학습과 연결되지 않는 내용 없는 말은 잡담으로 처리한다
     if (intent == "change_goal" and not forced_intent and _new_topic and _cur_topic
             and _new_topic not in _cur_topic and _cur_topic not in _new_topic):
         messages.clear()
@@ -1905,6 +1953,10 @@ def study_turn(user_text, forced_intent=None):
         # "모르겠어"는 설명 요청이 아니라 막힘 신호다: 질문→힌트→(답 안내) 순서로 도움을 올린다 (규칙 6).
         intent = "continue"
         assessment["learner_stuck"] = True
+    _resume_pending = bool(_record().pop("pending_resume", False)) if learning_context.get("concept_id") else False
+    if (_resume_pending and intent == "continue" and not assessment.get("has_content_attempt")
+            and _is_short_yes(user_text) and (_record().get("active_task") or {}).get("prompt")):
+        intent = "resume"         # v3.15: 질문에 답한 뒤 '응, 이어서 하자' → 직전 질문으로 돌아간다
     if intent in NON_EVIDENCE_INTENTS:
         # 질문·요청·진행 방식 선택은 이해 증거가 아니다 (규칙 3).
         assessment["has_content_attempt"] = False
@@ -1973,12 +2025,22 @@ def study_turn(user_text, forced_intent=None):
         record["awaiting_learner_choice"] = False
     record["last_action"] = action
 
-    try:
-        response_text = _make_response(user_text, action, record, assessment, intent)
-    except Exception as e:
-        print("응답 생성 단계 오류:", repr(e))
-        print("평가와 상태 기록은 저장되었지만, 사용자 응답 생성에 실패했어요.")
-        return
+    _task_q = _last_task_question((record.get("active_task") or {}).get("prompt", ""))
+    if action == "resume_task":
+        response_text = "좋아요, 이어서 볼게요." + ("\n\n" + _task_q if _task_q else "")
+    else:
+        try:
+            response_text = _make_response(user_text, action, record, assessment, intent)
+        except Exception as e:
+            print("응답 생성 단계 오류:", repr(e))
+            print("평가와 상태 기록은 저장되었지만, 사용자 응답 생성에 실패했어요.")
+            return
+    if action == "off_topic_redirect":
+        # v3.15: 잡담은 짧게 받고 하던 질문을 그대로 다시 보여 준다 (매번 같은 방식으로)
+        _ack = re.split(r"(?<=[.!。])\s+|\n+", response_text.strip())[0].strip()
+        if not _ack or "?" in _ack or "？" in _ack or len(_ack) > 80:
+            _ack = "그 얘기는 공부 끝나고 해요!"
+        response_text = _ack + ("\n\n하던 질문으로 돌아갈게요. " + _task_q if _task_q else " 하던 개념으로 돌아갈게요.")
 
     if action == "hint" and len(response_text) > MAX_HINT_CHARS:
         # 힌트가 설명으로 변하면 다시 쓰게 한다 (규칙 6: 한 턴에 도움 한 단계만).
@@ -2027,6 +2089,8 @@ def study_turn(user_text, forced_intent=None):
             "last_prompt": response_text[:1200],
             "target_dimension": (record.get("wrap_target") or {}).get("dimension") if action == "wrap_up_check" else None
         }
+    elif action in KEEP_TASK_ACTIONS:
+        pass      # v3.15: 잡담·학습자 질문·이어서 하기는 진행 중인 과제를 그대로 둔다
     else:
         record["active_task"] = None
 
@@ -2087,7 +2151,8 @@ def _dbg(msg):
 
 def _limit_for(action, record):
     tr = record.get("transition") or {}
-    if action in ("full_explanation", "reveal_and_next", "wrap_up_summary", "review_reveal", "practice", "review"):
+    if action in ("full_explanation", "reveal_and_next", "wrap_up_summary", "review_reveal", "practice", "review",
+                  "answer_side_question", "off_topic_redirect", "resume_task") or (action == "advance_next" and tr.get("how") == "moved_on"):
         return MAX_EXPLAIN_CHARS
     if action == "hint":
         return MAX_HINT_CHARS      # 규칙 6: 힌트는 한 단계만, 짧게
@@ -2244,8 +2309,44 @@ ACTION_RULES = {
     "full_explanation": [1, 8], "practice": [1], "review": [1, 10], "wrap_up_check": [10],
     "wrap_up_summary": [10], "closing_ack": [10], "pause_ack": [10], "progress_report": [1], "review_done": [1], "review_reveal": [1, 10], "offer_direction_choice": [1],
     "next_unit_choice": [1], "goal_clarification": [1], "offer_learner_choice": [9],
-    "reasoning_question": [3, 5, 7], "transfer_question": [3, 5, 7]
+    "reasoning_question": [3, 5, 7], "transfer_question": [3, 5, 7],
+    "off_topic_redirect": [1, 2], "answer_side_question": [1, 4], "resume_task": [1]
 }
+
+
+# v3.15: 진행 중인 과제를 지우지 않는 행동 (잡담·학습자 질문·이어서 하기)
+KEEP_TASK_ACTIONS = {"off_topic_redirect", "answer_side_question", "resume_task"}
+
+_STUDY_REQUEST_RE = re.compile(r"(공부|학습|배우|배워|알고\s*싶|알려\s*줘|가르쳐|설명해|넘어가|바꾸|바꿔|하고\s*싶|할래|해\s*보자|하자|시험)")
+_YES_WORDS = {"응", "어", "네", "넹", "예", "웅", "ㅇㅇ", "ㅇㅋ", "오키", "오케이", "ok", "okay", "좋아", "좋아요", "그래", "그래요",
+              "콜", "고고", "ㄱㄱ", "이어서", "계속", "다시", "해", "해요", "하자", "할게", "할래", "가자", "볼게", "해줘",
+              "해주세요", "진행", "진행해", "그럼", "그러자"}
+
+
+def _sounds_like_study_request(text):
+    """'X 공부하고 싶어', '다른 주제로 넘어가자'처럼 공부 의사가 드러나는 말인지 (잡담과 구분)."""
+    return bool(_STUDY_REQUEST_RE.search(str(text or "")))
+
+
+def _is_short_yes(text):
+    """'응', 'ㅇㅇ', '좋아 이어서 하자'처럼 짧은 동의인지 (모든 단어가 동의·진행 표현일 때만)."""
+    words = re.sub(r"[!~.,ㅋㅎ?？]+", " ", str(text or "")).strip().lower().split()
+    return 0 < len(words) <= 4 and all(w in _YES_WORDS for w in words)
+
+
+def _last_task_question(prompt):
+    """진행 중이던 과제에서 학습자에게 던진 마지막 질문 부분만 꺼낸다 (다시 보여 주기용)."""
+    p = str(prompt or "").strip()
+    if not p:
+        return ""
+    parts = [x.strip() for x in re.split(r"\n\s*\n", p) if x.strip()]
+    last = parts[-1] if parts else p
+    if "?" not in last and "？" not in last:
+        qs = [s for s in re.split(r"(?<=[.!?？])\s+", p) if "?" in s or "？" in s]
+        if qs:
+            last = qs[-1]
+    last = re.sub(r"^(좋아요|맞아요|괜찮아요|그렇죠|네|좋습니다)[.!]\s*", "", last)   # 앞의 짧은 인정 말은 빼고 다시 보여 준다
+    return last[:400]
 
 
 ASK_COUNT_ACTIONS = {"diagnostic_question", "guided_question", "hint", "diagnose_misconception",
@@ -2256,7 +2357,8 @@ TASK_ACTIONS = ASK_COUNT_ACTIONS | {"wrap_up_check", "practice", "review", "full
 
 
 NON_EVIDENCE_INTENTS = {"explain", "practice", "skip_check", "finish_unit", "review",
-                        "next_unit", "process_complaint", "change_goal", "pause_session", "progress_query"}
+                        "next_unit", "process_complaint", "change_goal", "pause_session", "progress_query",
+                        "off_topic", "side_question", "resume"}
 
 
 def _rule_check(response_text, action, old_state, new_state, record):
@@ -2339,7 +2441,7 @@ def finish_unit():
 
 def export_records(filename=SAVE_FILE, quiet=False):
     payload = {
-        "version": 3.14,
+        "version": 3.15,
         "saved_at": datetime.now().isoformat(timespec="seconds"),
         "learning_context": learning_context,
         "learner_prefs": dict(learner_prefs),
