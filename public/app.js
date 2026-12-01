@@ -14,7 +14,8 @@
     practice: "연습 문제", review: "복습 질문", review_done: "복습 완료", review_reveal: "복습 답 안내",
     wrap_up_check: "마무리 확인 질문", wrap_up_summary: "마무리 요약", closing_ack: "마무리 인사", pause_ack: "잠시 멈춤",
     progress_report: "진행 상황 안내", offer_direction_choice: "방향 선택 제안", next_unit_choice: "다음 단원 선택",
-    goal_clarification: "목적지 확인", offer_learner_choice: "학습자 선택 제안"
+    goal_clarification: "목적지 확인", offer_learner_choice: "학습자 선택 제안",
+    answer_side_question: "학습자 질문에 답하기", off_topic_redirect: "잡담 후 원래 질문으로", resume_task: "하던 질문으로 돌아가기"
   };
   const DIM_LABEL = { concept: "C", reasoning: "R", transfer: "T" };
   const STAGE_LABEL = { C: "지금: 개념", R: "지금: 이유", T: "지금: 적용", done: "완료" };   // v3.14 per_skill C→R→T
@@ -779,7 +780,7 @@
   function exportRecords() {
     const st = store.learn.state || {};
     const payload = {
-      version: 3.14, saved_at: nowIso().slice(0, 19),
+      version: 3.15, saved_at: nowIso().slice(0, 19),
       learner_prefs: st.learner_prefs || { term_style: "bilingual" },
       learning_context: st.learning_context || { topic: "", goal: "", concept_id: "" },
       concept_records: st.concept_records || {}, logs: st.logs || [],
@@ -788,7 +789,7 @@
         pending_start_requests: st.pending_start_requests || [], messages: (st.messages || []).slice(-12) },
       web: { chat: store.learn.chat, pending_post_explanation_check: !!st.pending_post_explanation_check }
     };
-    download(`study_llm_v3_13_records.json`, JSON.stringify(payload, null, 2));
+    download(`study_llm_v3_15_records.json`, JSON.stringify(payload, null, 2));
   }
   $("#recExport").addEventListener("click", exportRecords);
   $("#recImport").addEventListener("change", async (e) => {
