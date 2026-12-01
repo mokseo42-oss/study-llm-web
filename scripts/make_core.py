@@ -90,11 +90,11 @@ def _cross_unit_vulnerabilities(current_cid=None, limit=5):
 '''
 
 core = "\n\n\n".join([
-    '"""STUDY LLM controller core — notebook v3.14 port for the web.\n\nGenerated from notebook/STUDY_LLM_v3_14.ipynb (cells 0-4) by scripts/make_core.py.\nController logic, prompts and state rules are unchanged; only Colab/IPython I/O was replaced\nand auxiliary rule 2 (cross-unit vulnerability re-check) was added.\n"""',
+    '"""STUDY LLM controller core — notebook v3.15 port for the web.\n\nGenerated from notebook/STUDY_LLM_v3_15.ipynb (cells 0-4) by scripts/make_core.py.\nController logic, prompts and state rules are unchanged; only Colab/IPython I/O was replaced\nand auxiliary rule 2 (cross-unit vulnerability re-check) was added.\n"""',
     c0, cells[1], cells[2], c3, cells[4]])
 open(sys.argv[2], "w", encoding="utf-8").write(core)
 
 # notebook regression tests (cells 5-9) as one script that runs after the core
-tests = "\n\n".join(cells[5:10])
+tests = "\n\n".join(cells[5:11])   # v3.15: 셀 10 (v3.15 회귀 테스트)까지 포함. 셀 11은 대화 시작용이라 제외
 open(sys.argv[3], "w", encoding="utf-8").write(tests)
 print("ok", len(core.splitlines()), "lines core;", len(tests.splitlines()), "lines tests")
